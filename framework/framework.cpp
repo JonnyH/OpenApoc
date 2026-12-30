@@ -757,28 +757,6 @@ void Framework::displayInitialise()
 	}
 	LogInfo("Init display");
 	int display_flags = SDL_WINDOW_OPENGL;
-#ifdef OPENAPOC_GLES
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-#else
-#ifdef SDL_OPENGL_CORE
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-#endif
-
-#endif
-#ifdef DEBUG_RENDERER
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_DEBUG_FLAG);
-#endif
-	// Request context version 3.0
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-	// Request RGBA8888 - change if needed
-	SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
-	SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
-	SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
-	SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
-	SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-
-	SDL_GL_SetSwapInterval(Options::swapInterval.get());
 
 	ScreenMode mode = optionsScreenMode();
 	if (mode == ScreenMode::Unknown)
@@ -809,67 +787,123 @@ void Framework::displayInitialise()
 		         scrW, scrH);
 	}
 
-	p->window =
-	    SDL_CreateWindow("OpenApoc", SDL_WINDOWPOS_UNDEFINED_DISPLAY(displayNumber),
-	                     SDL_WINDOWPOS_UNDEFINED_DISPLAY(displayNumber), scrW, scrH, display_flags);
-
-	if (!p->window)
+	struct GLContextAttempt
 	{
-		LogError("Failed to create window \"{0}\"", SDL_GetError());
-		exit(1);
-	}
+		int profileMask;
+		int major;
+		int minor;
+		int flags;
+		const char *label;
+	};
 
-	p->context = SDL_GL_CreateContext(p->window);
-	if (!p->context)
+	auto destroyWindowAndContext = [this]()
 	{
-		LogWarning("Could not create GL context! [SDLError: {0}]", SDL_GetError());
-		LogWarning("Attempting to create context by lowering the requested version");
-		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+		if (p->context)
+		{
+			SDL_GL_DeleteContext(p->context);
+			p->context = nullptr;
+		}
+		if (p->window)
+		{
+			SDL_DestroyWindow(p->window);
+			p->window = nullptr;
+		}
+	};
+
+	auto tryCreateContext = [&, this](const GLContextAttempt &attempt) -> bool
+	{
+		destroyWindowAndContext();
+		SDL_GL_ResetAttributes();
+		SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+		SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+		SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+		SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+		SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+		if (attempt.profileMask != 0)
+		{
+			SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, attempt.profileMask);
+		}
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, attempt.major);
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, attempt.minor);
+		if (attempt.flags != 0)
+		{
+			SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, attempt.flags);
+		}
+
+		LogInfo("Attempting to create {0} OpenGL context ({1}.{2})", attempt.label, attempt.major,
+		        attempt.minor);
+		p->window = SDL_CreateWindow("OpenApoc", SDL_WINDOWPOS_UNDEFINED_DISPLAY(displayNumber),
+		                             SDL_WINDOWPOS_UNDEFINED_DISPLAY(displayNumber), scrW, scrH,
+		                             display_flags);
+		if (!p->window)
+		{
+			LogWarning("Failed to create window for {0}: \"{1}\"", attempt.label, SDL_GetError());
+			return false;
+		}
+
 		p->context = SDL_GL_CreateContext(p->window);
 		if (!p->context)
 		{
-			LogError("Failed to create GL context! [SDLerror: {0}]", SDL_GetError());
-			SDL_DestroyWindow(p->window);
-			exit(1);
+			LogWarning("Could not create {0} GL context! [SDLError: {1}]", attempt.label,
+			           SDL_GetError());
+			destroyWindowAndContext();
+			return false;
 		}
-	}
-	// Output the context parameters
-	LogInfo("Created OpenGL context, parameters:");
-	int value;
-	SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &value);
-	UString profileType;
-	switch (value)
-	{
-		case SDL_GL_CONTEXT_PROFILE_ES:
-			profileType = "ES";
-			break;
-		case SDL_GL_CONTEXT_PROFILE_CORE:
-			profileType = "Core";
-			break;
-		case SDL_GL_CONTEXT_PROFILE_COMPATIBILITY:
-			profileType = "Compatibility";
-			break;
-		default:
-			profileType = "Unknown";
-	}
-	LogInfo("  Context profile: {0}", profileType);
-	int ctxMajor, ctxMinor;
-	SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &ctxMajor);
-	SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &ctxMinor);
-	LogInfo("  Context version: {0}.{1}", ctxMajor, ctxMinor);
-	int bitsRed, bitsGreen, bitsBlue, bitsAlpha;
-	SDL_GL_GetAttribute(SDL_GL_RED_SIZE, &bitsRed);
-	SDL_GL_GetAttribute(SDL_GL_GREEN_SIZE, &bitsGreen);
-	SDL_GL_GetAttribute(SDL_GL_BLUE_SIZE, &bitsBlue);
-	SDL_GL_GetAttribute(SDL_GL_ALPHA_SIZE, &bitsAlpha);
-	LogInfo("  RGBA bits: {0}-{1}-{2}-{3}", bitsRed, bitsGreen, bitsBlue, bitsAlpha);
-	SDL_GL_MakeCurrent(p->window, p->context); // for good measure?
-	SDL_ShowCursor(SDL_DISABLE);
+
+		if (SDL_GL_MakeCurrent(p->window, p->context) != 0)
+		{
+			LogWarning("Could not make {0} GL context current! [SDLError: {1}]", attempt.label,
+			           SDL_GetError());
+			destroyWindowAndContext();
+			return false;
+		}
+
+		// Output the context parameters
+		LogInfo("Created OpenGL context, parameters:");
+		int value = 0;
+		SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &value);
+		UString profileType;
+		switch (value)
+		{
+			case SDL_GL_CONTEXT_PROFILE_ES:
+				profileType = "ES";
+				break;
+			case SDL_GL_CONTEXT_PROFILE_CORE:
+				profileType = "Core";
+				break;
+			case SDL_GL_CONTEXT_PROFILE_COMPATIBILITY:
+				profileType = "Compatibility";
+				break;
+			default:
+				profileType = "Default";
+				break;
+		}
+		LogInfo("  Context profile: {0}", profileType);
+		int ctxMajor = 0, ctxMinor = 0;
+		SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &ctxMajor);
+		SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &ctxMinor);
+		LogInfo("  Context version: {0}.{1}", ctxMajor, ctxMinor);
+		int bitsRed = 0, bitsGreen = 0, bitsBlue = 0, bitsAlpha = 0;
+		SDL_GL_GetAttribute(SDL_GL_RED_SIZE, &bitsRed);
+		SDL_GL_GetAttribute(SDL_GL_GREEN_SIZE, &bitsGreen);
+		SDL_GL_GetAttribute(SDL_GL_BLUE_SIZE, &bitsBlue);
+		SDL_GL_GetAttribute(SDL_GL_ALPHA_SIZE, &bitsAlpha);
+		LogInfo("  RGBA bits: {0}-{1}-{2}-{3}", bitsRed, bitsGreen, bitsBlue, bitsAlpha);
+		return true;
+	};
 
 	p->registeredRenderers["GLES_3_0"].reset(getGLES30RendererFactory());
 #ifndef __ANDROID__ // GL2 is not available on Android
 	p->registeredRenderers["GL_2_0"].reset(getGL20RendererFactory());
+#endif
+
+	int debugFlags = 0;
+#ifdef DEBUG_RENDERER
+	debugFlags |= SDL_GL_CONTEXT_DEBUG_FLAG;
+#endif
+	int coreFlags = debugFlags;
+#ifdef __APPLE__
+	coreFlags |= SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG;
 #endif
 
 	for (auto &rendererName : split(Options::renderersOption.get(), ":"))
@@ -880,21 +914,58 @@ void Framework::displayInitialise()
 			LogInfo("Renderer \"{0}\" not in supported list", rendererName);
 			continue;
 		}
-		Renderer *r = rendererFactory->second->create();
-		if (!r)
+
+		std::vector<GLContextAttempt> attempts;
+		if (rendererName == "GLES_3_0")
 		{
-			LogInfo("Renderer \"{0}\" failed to init", rendererName);
-			continue;
+#ifdef OPENAPOC_GLES
+			attempts.push_back({SDL_GL_CONTEXT_PROFILE_ES, 3, 0, debugFlags, "OpenGL ES 3.0"});
+#else
+			attempts.push_back(
+			    {SDL_GL_CONTEXT_PROFILE_CORE, 3, 3, coreFlags, "Desktop OpenGL 3.3 Core"});
+			attempts.push_back({SDL_GL_CONTEXT_PROFILE_ES, 3, 0, debugFlags, "OpenGL ES 3.0"});
+			attempts.push_back({0, 3, 0, debugFlags, "OpenGL 3.0 Default"});
+#endif
 		}
-		this->renderer.reset(r);
-		LogInfo("Using renderer: {0}", this->renderer->getName());
-		break;
+		else
+		{
+			attempts.push_back({0, 2, 0, 0, "OpenGL 2.0 Legacy"});
+		}
+
+		for (const auto &attempt : attempts)
+		{
+			if (!tryCreateContext(attempt))
+			{
+				continue;
+			}
+			Renderer *r = rendererFactory->second->create();
+			if (r)
+			{
+				this->renderer.reset(r);
+				LogInfo("Using renderer: {0}", this->renderer->getName());
+				break;
+			}
+			LogInfo("Renderer \"{0}\" failed to init with {1} context", rendererName,
+			        attempt.label);
+			destroyWindowAndContext();
+		}
+
+		if (this->renderer)
+		{
+			break;
+		}
 	}
 	if (!this->renderer)
 	{
 		LogError("No functional renderer found");
 		abort();
 	}
+	if (SDL_GL_SetSwapInterval(Options::swapInterval.get()) != 0)
+	{
+		LogWarning("Failed to set swap interval {0}: \"{1}\"", Options::swapInterval.get(),
+		           SDL_GetError());
+	}
+	SDL_ShowCursor(SDL_DISABLE);
 	this->p->defaultSurface = this->renderer->getDefaultSurface();
 
 	int width, height;

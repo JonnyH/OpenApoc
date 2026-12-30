@@ -12,19 +12,27 @@ class Gles3
   private:
 	class Gles3Loader;
 	Gles3Loader *loader;
-	bool desktop_extension;
 
   public:
-	// If 'desktop_extension' is true that means we're on a 'desktop' GL context
-	// with GL_ARB_ES3_compatibility, thus should GetProcAddress instead of dlsym
-	// for symbol resolution
-	static bool supported(bool desktop_extension, std::string lib_name = "libGLESv2.so");
-	Gles3(bool desktop_extension, std::string lib_name = "libGLESv2.so");
+	enum class Profile
+	{
+		None,
+		GLES3,            // Native OpenGL ES 3.0+
+		DesktopGL33,      // Desktop OpenGL 3.3+ (Core or Compatibility)
+		DesktopES3Compat, // Desktop OpenGL 3.x (< 3.3) with GL_ARB_ES3_compatibility
+	};
+
+	static Profile detectProfile();
+	Gles3(Profile profile);
 	~Gles3();
 
+	bool hasRequiredFunctions() const;
+
+	Profile profile;
 	std::string VersionString;
 	std::string VendorString;
 	std::string RendererString;
+	std::string ShadingLanguageVersionString;
 	std::string ExtensionString;
 	std::set<std::string> Extensions;
 

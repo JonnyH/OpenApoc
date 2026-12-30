@@ -45,23 +45,48 @@ static const auto SCRATCH_TEX_SLOT = GL::TEXTURE3;
 GL::GLuint CreateShader(GL::GLenum type, const UString &source)
 {
 	GL::GLuint shader = gl->CreateShader(type);
-	auto sourceString = source;
+	UString header;
+	if (gl->profile == GL::Profile::DesktopGL33)
+	{
+		header = "#version 330 core\n";
+	}
+	else
+	{
+		header = "#version 300 es\n";
+		if (type == GL::FRAGMENT_SHADER)
+		{
+			// FIXME: highp is rather excessive...
+			header += "precision highp float;\n"
+			          "precision highp int;\n"
+			          "precision highp usampler2D;\n"
+			          "precision highp usampler2DArray;\n"
+			          "precision mediump sampler2D;\n"
+			          "precision mediump sampler2DArray;\n";
+		}
+	}
+	auto sourceString = header + source;
 	const GL::GLchar *string = sourceString.c_str();
-	GL::GLint stringLength = sourceString.length();
+	GL::GLint stringLength = static_cast<GL::GLint>(sourceString.length());
 	gl->ShaderSource(shader, 1, &string, &stringLength);
 	gl->CompileShader(shader);
-	GL::GLint compileStatus;
+	GL::GLint compileStatus = GL::FALSE;
 	gl->GetShaderiv(shader, GL::COMPILE_STATUS, &compileStatus);
 	if (compileStatus == GL::TRUE)
 		return shader;
 
-	GL::GLint logLength;
+	GL::GLint logLength = 0;
 	gl->GetShaderiv(shader, GL::INFO_LOG_LENGTH, &logLength);
 
-	std::unique_ptr<char[]> log(new char[logLength]);
-	gl->GetShaderInfoLog(shader, logLength, NULL, log.get());
-
-	LogError("Shader compile error: {0}", log.get());
+	if (logLength > 0)
+	{
+		std::unique_ptr<char[]> log(new char[logLength]);
+		gl->GetShaderInfoLog(shader, logLength, NULL, log.get());
+		LogError("Shader compile error: {0}", log.get());
+	}
+	else
+	{
+		LogError("Shader compile error (empty log)");
+	}
 
 	gl->DeleteShader(shader);
 	return 0;
@@ -214,6 +239,20 @@ class Spritesheet
 	Spritesheet(Vec2<int> page_size, GL::GLenum format)
 	    : page_size(page_size), format(format), tex_id(0)
 	{
+		// Allocate a valid 1x1x1 placeholder texture so the TEXTURE_2D_ARRAY sampler is always
+		// bound to a complete, format-matched texture even before any sprite of this type is
+		// uploaded (strict Core Profile / macOS drivers).
+		gl->GenTextures(1, &this->tex_id);
+		gl->ActiveTexture(SCRATCH_TEX_SLOT);
+		gl->BindTexture(GL::TEXTURE_2D_ARRAY, this->tex_id);
+		gl->TexParameteri(GL::TEXTURE_2D_ARRAY, GL::TEXTURE_MIN_FILTER, GL::NEAREST);
+		gl->TexParameteri(GL::TEXTURE_2D_ARRAY, GL::TEXTURE_MAG_FILTER, GL::NEAREST);
+		gl->TexParameteri(GL::TEXTURE_2D_ARRAY, GL::TEXTURE_WRAP_S, GL::CLAMP_TO_EDGE);
+		gl->TexParameteri(GL::TEXTURE_2D_ARRAY, GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE);
+		GL::GLenum data_format = (format == GL::R8UI) ? GL::RED_INTEGER : GL::RGBA;
+		const uint8_t zero[4] = {0, 0, 0, 0};
+		gl->TexImage3D(GL::TEXTURE_2D_ARRAY, 0, this->format, 1, 1, 1, 0, data_format,
+		               GL::UNSIGNED_BYTE, zero);
 	}
 	~Spritesheet()
 	{
@@ -449,7 +488,7 @@ class SpriteBuffer
 			gl->DeleteBuffers(1, &vertex_buffer_id);
 	}
 	bool isFull() const { return buffer_contents >= this->buffer.size(); }
-	bool isEmpty() const { return this->buffer.empty(); }
+	bool isEmpty() const { return this->buffer_contents == 0; }
 	void reset() { this->buffer_contents = 0; }
 	void pushRGB(sp<SpritesheetEntry> e, Vec2<float> screenPos, Vec2<float> screenSize, Colour tint)
 	{
@@ -503,7 +542,6 @@ class SpriteDrawMachine
 {
   private:
 	const char *SpriteProgram_vertexSource = {
-	    "#version 300 es\n"
 	    // Position is expected to be vertices of a {0,0},{1,1} pair of triangles
 	    "layout (location = 0) in vec2 in_position;\n"
 	    "layout (location = 1) in int in_uses_palette;\n"
@@ -527,30 +565,26 @@ class SpriteDrawMachine
 	    // This calculates the screen position from (0..viewport_size)
 	    "  vec2 tmp_pos = in_screen_position + in_position * in_screen_size;\n"
 	    // Then scales that to (-1..1)
-	    "  tmp_pos = ((tmp_pos / viewport_size) - vec2(0.5,0.5)) * vec2(2,2);\n"
-	    "  if (flipY) gl_Position = vec4(tmp_pos.x, -tmp_pos.y, 0, 1);\n"
-	    "  else  gl_Position = vec4(tmp_pos.x, tmp_pos.y, 0, 1);\n"
+	    "  tmp_pos = ((tmp_pos / viewport_size) - vec2(0.5, 0.5)) * vec2(2.0, 2.0);\n"
+	    "  if (flipY) gl_Position = vec4(tmp_pos.x, -tmp_pos.y, 0.0, 1.0);\n"
+	    "  else  gl_Position = vec4(tmp_pos.x, tmp_pos.y, 0.0, 1.0);\n"
 	    "}\n"};
 
 	const char *SpriteProgram_fragmentSource = {
-	    "#version 300 es\n"
-	    // FIXME: highp is rather excessive...
-	    "precision highp float;\n"
-	    "precision highp int;\n"
 	    "in vec2 texcoord;\n"
 	    "in vec4 tint;\n"
 	    "flat in int page;\n"
 	    "flat in int uses_palette;\n"
-	    "uniform highp isampler2DArray paletted_spritesheets;\n"
-	    "uniform mediump sampler2DArray rgb_spritesheets;\n"
+	    "uniform usampler2DArray paletted_spritesheets;\n"
+	    "uniform sampler2DArray rgb_spritesheets;\n"
 	    "uniform sampler2D palette;\n"
-	    "out vec4 out_colour;\n"
+	    "layout (location = 0) out vec4 out_colour;\n"
 	    "void main() {\n"
 	    "  if (uses_palette == 1) {\n"
-	    "    int idx = texelFetch(paletted_spritesheets, ivec3(texcoord.x, texcoord.y, page), "
+	    "    uint idx = texelFetch(paletted_spritesheets, ivec3(texcoord.x, texcoord.y, page), "
 	    "0).r;\n"
-	    "    if (idx == 0) discard;\n"
-	    "    out_colour = texelFetch(palette, ivec2(idx, 0), 0) * tint;\n"
+	    "    if (idx == 0u) discard;\n"
+	    "    out_colour = texelFetch(palette, ivec2(int(idx), 0), 0) * tint;\n"
 	    "  } else {\n"
 	    "    out_colour = texelFetch(rgb_spritesheets, ivec3(texcoord.x, texcoord.y, page), 0) * "
 	    "tint;\n"
@@ -587,13 +621,18 @@ class SpriteDrawMachine
 	unsigned int used_buffers = 0;
 	SpriteDrawMachine(unsigned int bufferSize, unsigned int bufferCount,
 	                  Vec2<unsigned int> spritesheet_page_size)
-	    : current_buffer(0), palette_spritesheet(spritesheet_page_size, GL::R8UI),
+	    : current_buffer(0), sprite_program_id(0),
+	      palette_spritesheet(spritesheet_page_size, GL::R8UI),
 	      rgb_spritesheet(spritesheet_page_size, GL::RGBA8)
 	{
 		LogAssert(bufferSize > 0);
 		LogAssert(bufferCount > 0);
 		this->sprite_program_id =
 		    CompileProgram(SpriteProgram_vertexSource, SpriteProgram_fragmentSource);
+		if (!this->sprite_program_id)
+		{
+			return;
+		}
 
 		gl->UseProgram(this->sprite_program_id);
 
@@ -617,6 +656,7 @@ class SpriteDrawMachine
 		for (unsigned int i = 0; i < bufferCount; i++)
 			this->buffers.emplace_back(new SpriteBuffer(bufferSize));
 	}
+	bool isValid() const { return this->sprite_program_id != 0; }
 	~SpriteDrawMachine()
 	{
 		if (sprite_program_id)
@@ -811,7 +851,6 @@ class TexturedDrawMachine
 {
   private:
 	const char *TexProgram_vertexSource = {
-	    "#version 300 es\n"
 	    "layout (location = 0) in vec2 in_position;\n"
 	    "layout (location = 1) in vec2 in_texcoords;\n"
 	    "layout (location = 2) in vec4 in_tint;\n"
@@ -822,27 +861,23 @@ class TexturedDrawMachine
 	    "void main() {\n"
 	    "  texcoord = in_texcoords * tex_size;\n"
 	    "  tint = in_tint;\n"
-	    "  if (flipY) gl_Position = vec4(in_position.x, -in_position.y, 0, 1);\n"
-	    "  else  gl_Position = vec4(in_position.x, in_position.y, 0, 1);\n"
+	    "  if (flipY) gl_Position = vec4(in_position.x, -in_position.y, 0.0, 1.0);\n"
+	    "  else  gl_Position = vec4(in_position.x, in_position.y, 0.0, 1.0);\n"
 	    "}\n"};
 	const char *TexProgram_fragmentSource = {
-	    "#version 300 es\n"
-	    // FIXME: highp is rather excessive...
-	    "precision highp float;\n"
-	    "precision highp int;\n"
 	    "in vec2 texcoord;\n"
 	    "in vec4 tint;\n"
 	    "uniform int uses_palette;\n"
-	    "uniform highp isampler2D palette_texture;\n"
-	    "uniform mediump sampler2D rgb_texture;\n"
+	    "uniform usampler2D palette_texture;\n"
+	    "uniform sampler2D rgb_texture;\n"
 	    "uniform sampler2D palette;\n"
-	    "out vec4 out_colour;\n"
+	    "layout (location = 0) out vec4 out_colour;\n"
 	    "void main() {\n"
 	    "  vec4 tmp_colour;\n"
 	    "  if (uses_palette == 1) {\n"
-	    "    int idx = texelFetch(palette_texture, ivec2(texcoord.x, texcoord.y), 0).r;\n"
-	    "    if (idx == 0) discard;\n"
-	    "    tmp_colour = texelFetch(palette, ivec2(idx, 0), 0);\n"
+	    "    uint idx = texelFetch(palette_texture, ivec2(texcoord.x, texcoord.y), 0).r;\n"
+	    "    if (idx == 0u) discard;\n"
+	    "    tmp_colour = texelFetch(palette, ivec2(int(idx), 0), 0);\n"
 	    "  } else {\n"
 	    "    vec2 normalised_texture_coords = texcoord / vec2(textureSize(rgb_texture, 0));\n"
 	    "    tmp_colour = texture(rgb_texture, normalised_texture_coords);\n"
@@ -889,6 +924,10 @@ class TexturedDrawMachine
 	{
 		LogAssert(bufferCount > 0);
 		this->tex_program_id = CompileProgram(TexProgram_vertexSource, TexProgram_fragmentSource);
+		if (!this->tex_program_id)
+		{
+			return;
+		}
 
 		gl->UseProgram(this->tex_program_id);
 
@@ -940,6 +979,7 @@ class TexturedDrawMachine
 			this->buffers.push_back(b);
 		}
 	}
+	bool isValid() const { return this->tex_program_id != 0; }
 	~TexturedDrawMachine()
 	{
 		if (tex_program_id)
@@ -1075,7 +1115,6 @@ class ColouredDrawMachine
 {
   private:
 	const char *ColourProgram_vertexSource = {
-	    "#version 300 es\n"
 	    "layout (location = 0) in vec2 in_position;\n"
 	    "layout (location = 1) in vec4 in_colour;\n"
 	    "out vec4 colour;\n"
@@ -1085,16 +1124,13 @@ class ColouredDrawMachine
 	    "  colour = in_colour;\n"
 	    "  vec2 tmpPos = in_position;\n"
 	    "  tmpPos /= viewport_size;\n"
-	    "  tmpPos -= vec2(0.5,0.5);\n"
-	    "  tmpPos *= vec2(2,2);\n"
-	    "  if (flipY) gl_Position = vec4(tmpPos.x, -tmpPos.y, 0, 1);\n"
-	    "  else  gl_Position = vec4(tmpPos.x, tmpPos.y, 0, 1);\n"
+	    "  tmpPos -= vec2(0.5, 0.5);\n"
+	    "  tmpPos *= vec2(2.0, 2.0);\n"
+	    "  if (flipY) gl_Position = vec4(tmpPos.x, -tmpPos.y, 0.0, 1.0);\n"
+	    "  else  gl_Position = vec4(tmpPos.x, tmpPos.y, 0.0, 1.0);\n"
 	    "}\n"};
-	const char *ColourProgram_fragmentSource = {"#version 300 es\n"
-	                                            // FIXME: highp is rather excessive...
-	                                            "precision highp float;\n"
-	                                            "in vec4 colour;\n"
-	                                            "out vec4 out_colour;\n"
+	const char *ColourProgram_fragmentSource = {"in vec4 colour;\n"
+	                                            "layout (location = 0) out vec4 out_colour;\n"
 	                                            "void main() {\n"
 	                                            "  out_colour = colour;\n"
 	                                            "}\n"};
@@ -1134,6 +1170,10 @@ class ColouredDrawMachine
 
 		this->colour_program_id =
 		    CompileProgram(ColourProgram_vertexSource, ColourProgram_fragmentSource);
+		if (!this->colour_program_id)
+		{
+			return;
+		}
 
 		gl->UseProgram(this->colour_program_id);
 
@@ -1167,6 +1207,7 @@ class ColouredDrawMachine
 			this->buffers.push_back(b);
 		}
 	}
+	bool isValid() const { return this->colour_program_id != 0; }
 
 	// This expects screen coordinates as position values
 	void drawQuad(Vec2<float> positions[4], Colour colours[4], Vec2<unsigned int> viewport_size,
@@ -1300,9 +1341,16 @@ class OGLES30Renderer final : public Renderer
 	std::list<GL::GLuint> destroyed_texture_list;
 	std::mutex destroyed_framebuffer_list_mutex;
 	std::list<GL::GLuint> destroyed_framebuffer_list;
+	float lineWidthRange[2] = {1.0f, 1.0f};
 
   public:
 	OGLES30Renderer();
+	bool isValid() const
+	{
+		return this->spriteMachine && this->spriteMachine->isValid() && this->texturedMachine &&
+		       this->texturedMachine->isValid() && this->colouredDrawMachine &&
+		       this->colouredDrawMachine->isValid();
+	}
 
 	unsigned int maxSpriteBuffers = 0;
 	unsigned int maxTexturedBuffers = 0;
@@ -1599,17 +1647,50 @@ class OGLES30Renderer final : public Renderer
 	void drawLine(Vec2<float> p1, Vec2<float> p2, Colour c, float thickness) override
 	{
 		this->flush();
-		Vec2<float> positions[2];
-		Colour colours[2];
 		bool flip_y = (this->current_surface == this->default_surface);
 		auto viewport_size = this->current_surface->size;
 
+		// OpenGL 3.2+ Core Profile (including macOS) restricts glLineWidth to 1.0 and emits
+		// GL_INVALID_VALUE for wide lines. Extrude lines wider than 1px into a quad instead.
+		if (thickness > 1.0f)
+		{
+			Vec2<float> a = p1 + Vec2<float>{0.5f, 0.5f};
+			Vec2<float> b = p2 + Vec2<float>{0.5f, 0.5f};
+			Vec2<float> delta = b - a;
+			float len = glm::length(delta);
+			float halfWidth = thickness * 0.5f;
+			Vec2<float> quadPositions[4];
+			Colour quadColours[4] = {c, c, c, c};
+			if (len > 0.0f)
+			{
+				Vec2<float> perp = Vec2<float>{-delta.y, delta.x} * (halfWidth / len);
+				quadPositions[0] = a - perp;
+				quadPositions[1] = a + perp;
+				quadPositions[2] = b - perp;
+				quadPositions[3] = b + perp;
+			}
+			else
+			{
+				quadPositions[0] = a + Vec2<float>{-halfWidth, -halfWidth};
+				quadPositions[1] = a + Vec2<float>{-halfWidth, halfWidth};
+				quadPositions[2] = a + Vec2<float>{halfWidth, -halfWidth};
+				quadPositions[3] = a + Vec2<float>{halfWidth, halfWidth};
+			}
+			this->colouredDrawMachine->drawQuad(quadPositions, quadColours, viewport_size, flip_y);
+			return;
+		}
+
+		Vec2<float> positions[2];
+		Colour colours[2];
 		colours[0] = c;
 		colours[1] = c;
-		positions[0] = p1 + Vec2<float>{0.5, 0.5};
-		positions[1] = p2 + Vec2<float>{0.5, 0.5};
+		positions[0] = p1 + Vec2<float>{0.5f, 0.5f};
+		positions[1] = p2 + Vec2<float>{0.5f, 0.5f};
 
-		this->colouredDrawMachine->drawLine(positions, colours, viewport_size, flip_y, thickness);
+		float clampedThickness =
+		    std::clamp(thickness, this->lineWidthRange[0], this->lineWidthRange[1]);
+		this->colouredDrawMachine->drawLine(positions, colours, viewport_size, flip_y,
+		                                    clampedThickness);
 	}
 	void flush() override
 	{
@@ -1640,7 +1721,12 @@ class OGLES30Renderer final : public Renderer
 			this->destroyed_framebuffer_list.clear();
 		}
 	}
-	UString getName() override { return "GLES30 Renderer"; }
+	UString getName() override
+	{
+		if (gl && gl->profile == GL::Profile::DesktopGL33)
+			return "OpenGL 3.3 Core Renderer";
+		return "GLES30 Renderer";
+	}
 	sp<Surface> getDefaultSurface() override { return this->default_surface; }
 	// These can be called from any thread - e.g. from the Image destructors
 	void delete_texture_object(GL::GLuint id)
@@ -1696,22 +1782,8 @@ void GLESWRAP_APIENTRY debug_message_proc(GL::KhrDebug::GLenum, GL::KhrDebug::GL
 OGLES30Renderer::OGLES30Renderer() : state(State::Idle)
 {
 	this->bound_thread = std::this_thread::get_id();
-	this->spriteMachine.reset(
-	    new SpriteDrawMachine{spriteBufferSize, spriteBufferCount, spritesheetPageSize});
-	this->texturedMachine.reset(new TexturedDrawMachine{texturedBufferCount, this});
-	this->colouredDrawMachine.reset(new ColouredDrawMachine{quadBufferCount});
-	GL::GLint viewport[4];
-	gl->GetIntegerv(GL::VIEWPORT, viewport);
-	LogInfo("Viewport {{{0},{1},{2},{3}}}", viewport[0], viewport[1], viewport[2], viewport[3]);
-	this->default_surface = mksp<Surface>(Vec2<int>{viewport[2], viewport[3]});
-	this->default_surface->rendererPrivateData =
-	    mksp<GLSurface>(0, Vec2<int>{viewport[2], viewport[3]}, this);
-	this->current_surface = default_surface;
-	gl->Enable(GL::BLEND);
-	gl->BlendFuncSeparate(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA, GL::SRC_ALPHA, GL::DST_ALPHA);
-	gl->PixelStorei(GL::UNPACK_ALIGNMENT, 1);
 
-	GL::GLint max_texture_size;
+	GL::GLint max_texture_size = 0;
 	gl->GetIntegerv(GL::MAX_TEXTURE_SIZE, &max_texture_size);
 	LogAssert(max_texture_size > 0);
 	if (spritesheetPageSize.x > (unsigned int)max_texture_size ||
@@ -1723,6 +1795,15 @@ OGLES30Renderer::OGLES30Renderer() : state(State::Idle)
 		spritesheetPageSize.y = std::min(spritesheetPageSize.y, (unsigned int)max_texture_size);
 	}
 	LogInfo("Set spritesheet size to {0}", spritesheetPageSize);
+
+	gl->GetFloatv(GL::ALIASED_LINE_WIDTH_RANGE, this->lineWidthRange);
+	if (this->lineWidthRange[0] <= 0.0f || this->lineWidthRange[1] < this->lineWidthRange[0])
+	{
+		this->lineWidthRange[0] = 1.0f;
+		this->lineWidthRange[1] = 1.0f;
+	}
+	LogInfo("Aliased line width range: {{{0}, {1}}}", this->lineWidthRange[0],
+	        this->lineWidthRange[1]);
 
 	bool use_debug = false;
 
@@ -1737,45 +1818,69 @@ OGLES30Renderer::OGLES30Renderer() : state(State::Idle)
 		gl->Enable(static_cast<GL::GLenum>(GL::KhrDebug::DEBUG_OUTPUT));
 		gl->KHR_debug.DebugMessageCallback(debug_message_proc, NULL);
 	}
+
+	this->spriteMachine.reset(
+	    new SpriteDrawMachine{spriteBufferSize, spriteBufferCount, spritesheetPageSize});
+	this->texturedMachine.reset(new TexturedDrawMachine{texturedBufferCount, this});
+	this->colouredDrawMachine.reset(new ColouredDrawMachine{quadBufferCount});
+	if (!this->isValid())
+	{
+		LogWarning("One or more shader programs failed to compile/link");
+		return;
+	}
+
+	GL::GLint viewport[4];
+	gl->GetIntegerv(GL::VIEWPORT, viewport);
+	LogInfo("Viewport {{{0},{1},{2},{3}}}", viewport[0], viewport[1], viewport[2], viewport[3]);
+	this->default_surface = mksp<Surface>(Vec2<int>{viewport[2], viewport[3]});
+	this->default_surface->rendererPrivateData =
+	    mksp<GLSurface>(0, Vec2<int>{viewport[2], viewport[3]}, this);
+	this->current_surface = default_surface;
+	gl->Enable(GL::BLEND);
+	gl->BlendFuncSeparate(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA, GL::SRC_ALPHA, GL::DST_ALPHA);
+	gl->PixelStorei(GL::UNPACK_ALIGNMENT, 1);
+
 	renderer_dead = false;
 }
 
 class OGLES30RendererFactory : public RendererFactory
 {
-	bool alreadyInitialised;
-
   public:
-	OGLES30RendererFactory() : alreadyInitialised(false) {}
+	OGLES30RendererFactory() = default;
 	OpenApoc::Renderer *create() override
 	{
-		if (!alreadyInitialised)
+		LogAssert(gl == nullptr);
+		const auto profile = GL::detectProfile();
+		switch (profile)
 		{
-			LogAssert(gl == nullptr);
-			alreadyInitialised = true;
-			// First see if we're a direct OpenGL|ES context
-			if (GL::supported(true))
-			{
-				LogInfo("Using OpenGL ES3 compatibility");
-				gl.reset(new GL(true));
-			}
-			// Then check for ES3 compatibility extension on desktop OpenGL
-			else if (GL::supported(false))
-			{
-				LogInfo("Using OpenGL|ES context");
-				gl.reset(new GL(false));
-			}
-			else
-			{
-				LogInfo("Failed to find ES3-compatible device");
+			case GL::Profile::DesktopGL33:
+				LogInfo("Using Desktop OpenGL 3.3+ backend");
+				break;
+			case GL::Profile::GLES3:
+				LogInfo("Using OpenGL ES 3.0+ backend");
+				break;
+			case GL::Profile::DesktopES3Compat:
+				LogInfo("Using Desktop OpenGL with GL_ARB_ES3_compatibility backend");
+				break;
+			case GL::Profile::None:
+				LogInfo("Failed to find OpenGL 3.3+ or OpenGL ES 3.0+ compatible context");
 				return nullptr;
-			}
-			return new OGLES30Renderer();
 		}
-		else
+		gl.reset(new GL(profile));
+		if (!gl->hasRequiredFunctions())
 		{
-			LogWarning("Initialisation already attempted");
+			LogWarning("Missing required OpenGL entry points");
+			gl.reset();
 			return nullptr;
 		}
+		auto *renderer = new OGLES30Renderer();
+		if (!renderer->isValid())
+		{
+			delete renderer;
+			gl.reset();
+			return nullptr;
+		}
+		return renderer;
 	}
 };
 

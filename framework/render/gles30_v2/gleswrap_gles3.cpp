@@ -3,42 +3,8 @@
 #define GLESWRAP_GLES3
 #include "gleswrap.h"
 
-#if defined(GLESWRAP_PLATFORM_WGL)
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN 1
-#endif // WIN32_LEAN_AND_MEAN
-#ifndef NOMINMAX
-#define NOMINMAX 1
-#endif // NOMINMAX
-
-#include <Windows.h>
-#include <gl/GL.h>
-
-#elif defined(GLESWRAP_PLATFORM_GLX)
-
-#include <GL/glx.h>
-
-#elif defined(GLESWRAP_PLATFORM_EGL)
-
-#include <EGL/egl.h>
-
-#elif defined(GLESWRAP_PLATFORM_MACHO)
-#include <mach-o/dyld.h>
-#else
-#error Unknown platform
-#endif
-
-#if defined(__linux__)
-#define GLESWRAP_PLATFORM_DLFCN
-#define GLESWRAP_SUPPORT_DIRECT_LOADING
-#endif
-
-#if defined(GLESWRAP_PLATFORM_DLFCN)
-#include <dlfcn.h>
-#endif
-
-#include <cstring>
+#include <SDL_video.h>
+#include <cstdio>
 #include <string>
 
 static const std::string FUNCTION_PREFIX = "gl";
@@ -48,167 +14,113 @@ namespace gles_wrap
 
 class Gles3::Gles3Loader
 {
-
-  private:
-#if defined(GLESWRAP_PLATFORM_DLFCN)
-	void *dlfcn_handle;
-#elif defined(GLESWRAP_PLATFORM_WGL)
-	HMODULE win32_handle;
-#endif
-
-	bool desktop_extension;
-
   public:
-	Gles3Loader(bool desktop_extension, std::string lib_name) : desktop_extension(desktop_extension)
-	{
-		if (desktop_extension)
-		{
-#if defined(GLESWRAP_PLATFORM_DLFCN)
-			this->dlfcn_handle = nullptr;
-#elif defined(GLESWRAP_PLATFORM_WGL)
-			// Win32 may need to use LoadLibrary as wglGetProcAddress fails (on some systems?) for
-			// stuff in gl1.1 and below, as they're directly exported by opengl32.dll.
-			this->win32_handle = LoadLibraryA("opengl32.dll");
-#endif
-			return;
-		}
-		else
-		{
-#if defined(GLESWRAP_PLATFORM_DLFCN)
-			this->dlfcn_handle = dlopen(lib_name.c_str(), RTLD_NOW | RTLD_LOCAL);
-			if (!this->dlfcn_handle)
-			{
-				LogInfo("Failed to load library \"{0}\" : \"{1}\"", lib_name.c_str(), dlerror());
-			}
-#elif defined(GLESWRAP_PLATFORM_WGL)
-			this->win32_handle = LoadLibraryA("opengl32.dll");
-#endif
-		}
-	}
-	~Gles3Loader()
-	{
-#if defined(GLESWRAP_PLATFORM_DLFCN)
-		if (this->dlfcn_handle)
-			dlclose(this->dlfcn_handle);
-#elif defined(GLESWRAP_PLATFORM_WGL)
-		if (this->win32_handle)
-			FreeLibrary(this->win32_handle);
-#endif
-	}
 	template <typename T> bool load(T &func_pointer, const std::string &proc_name) const
 	{
 		auto full_proc_name = FUNCTION_PREFIX + proc_name;
-		if (desktop_extension)
-		{
-#if defined(GLESWRAP_PLATFORM_GLX)
-			func_pointer = reinterpret_cast<T>(
-			    glXGetProcAddress(reinterpret_cast<const ::GLubyte *>(full_proc_name.c_str())));
-			if (func_pointer)
-				return true;
-#elif defined(GLESWRAP_PLATFORM_WGL)
-			// Win32 may need to use LoadLibrary as wglGetProcAddress fails (on some systems?) for
-			// stuff in gl1.1 and below, as they're directly exported by opengl32.dll.
-			if (this->win32_handle)
-			{
-				func_pointer = reinterpret_cast<T>(GetProcAddress(
-				    this->win32_handle,
-				    reinterpret_cast<LPCSTR>(this->win32_handle, full_proc_name.c_str())));
-				if (func_pointer)
-					return true;
-			}
-			func_pointer = reinterpret_cast<T>(
-			    wglGetProcAddress(reinterpret_cast<LPCSTR>(full_proc_name.c_str())));
-			if (func_pointer)
-				return true;
-#elif defined(GLESWRAP_PLATFORM_EGL)
-			func_pointer = reinterpret_cast<T>(eglGetProcAddress(full_proc_name.c_str()));
-			if (func_pointer)
-				return true;
-#elif defined(GLESWRAP_PLATFORM_MACHO)
-			NSSymbol symbol = NULL;
-			// MacOS adds a '_' to C symbols apparently
-			std::string symName = std::string("_") + full_proc_name;
-			if (NSIsSymbolNameDefined(symName.c_str()))
-			{
-				symbol = NSLookupAndBindSymbol(symName.c_str());
-				func_pointer = reinterpret_cast<T>(NSAddressOfSymbol(symbol));
-				return true;
-			}
-			return false;
-#endif
-		}
-		else
-		{
-#if defined(GLESWRAP_PLATFORM_DLFCN)
-			if (this->dlfcn_handle)
-			{
-				func_pointer =
-				    reinterpret_cast<T>(dlsym(this->dlfcn_handle, full_proc_name.c_str()));
-				if (func_pointer)
-					return true;
-			}
-#elif defined(GLESWRAP_PLATFORM_WGL)
-			if (this->win32_handle)
-			{
-				func_pointer = reinterpret_cast<T>(GetProcAddress(
-				    this->win32_handle,
-				    reinterpret_cast<LPCSTR>(this->win32_handle, full_proc_name.c_str())));
-				if (func_pointer)
-					return true;
-			}
-#endif
-		}
-		return false;
+		func_pointer = reinterpret_cast<T>(SDL_GL_GetProcAddress(full_proc_name.c_str()));
+		return func_pointer != nullptr;
 	}
 };
 
-bool Gles3::supported(bool desktop_extension, std::string lib_name)
+Gles3::Profile Gles3::detectProfile()
 {
-	Gles3Loader tmp_loader(desktop_extension, lib_name);
+	Gles3Loader tmp_loader;
 
 	const GLubyte *(GLESWRAP_APIENTRY * LocalGetString)(GLenum name) = nullptr;
+	void(GLESWRAP_APIENTRY * LocalGetIntegerv)(GLenum pname, GLint * data) = nullptr;
+	const GLubyte *(GLESWRAP_APIENTRY * LocalGetStringi)(GLenum name, GLuint index) = nullptr;
+	GLenum(GLESWRAP_APIENTRY * LocalGetError)(void) = nullptr;
 
 	if (!tmp_loader.load(LocalGetString, "GetString"))
 	{
 		LogInfo("No \"glGetString\" symbol found");
-		return false;
+		return Profile::None;
+	}
+	tmp_loader.load(LocalGetIntegerv, "GetIntegerv");
+	tmp_loader.load(LocalGetStringi, "GetStringi");
+	tmp_loader.load(LocalGetError, "GetError");
+
+	const auto *versionRaw = reinterpret_cast<const char *>(LocalGetString(VERSION));
+	if (!versionRaw)
+	{
+		LogInfo("glGetString(GL_VERSION) returned null");
+		return Profile::None;
+	}
+	std::string version_string(versionRaw);
+	LogInfo("Detected GL_VERSION: \"{0}\"", version_string);
+
+	bool is_es = (version_string.rfind("OpenGL ES ", 0) == 0);
+
+	GLint major = 0;
+	GLint minor = 0;
+	if (LocalGetIntegerv)
+	{
+		if (LocalGetError)
+		{
+			while (LocalGetError() != NO_ERROR)
+			{
+			}
+		}
+		LocalGetIntegerv(MAJOR_VERSION, &major);
+		LocalGetIntegerv(MINOR_VERSION, &minor);
+		if (LocalGetError && LocalGetError() != NO_ERROR)
+		{
+			major = 0;
+			minor = 0;
+		}
 	}
 
-	if (desktop_extension)
+	if (major == 0)
 	{
-		std::string extension_list = reinterpret_cast<const char *>(LocalGetString(EXTENSIONS));
-		LogInfo("GL_EXTENSIONS: \"{0}\"", extension_list.c_str());
-		if (extension_list.find("GL_ARB_ES3_compatibility ") != extension_list.npos)
+		const char *verStart = version_string.c_str();
+		if (is_es)
 		{
-			return true;
+			verStart += 10; // strlen("OpenGL ES ")
 		}
-		return false;
+		if (std::sscanf(verStart, "%d.%d", &major, &minor) != 2)
+		{
+			LogInfo("Failed to parse OpenGL version from \"{0}\"", version_string);
+			return Profile::None;
+		}
 	}
-	else
+
+	LogInfo("Parsed OpenGL version: {0}.{1} ({2})", major, minor, is_es ? "ES" : "Desktop");
+
+	if (is_es)
 	{
-		std::string version_string = reinterpret_cast<const char *>(LocalGetString(VERSION));
-		if (version_string.find("OpenGL ES ") != 0)
+		if (major >= 3)
 		{
-			return false;
+			return Profile::GLES3;
 		}
-		// Remove the 'OpenGL ES ' prefix - 10 chars
-		version_string = version_string.substr(10, version_string.npos);
-		// Then check the version in 'x.y' format
-		auto major_version = version_string.substr(0, 1);
-		int major_version_int = stoi(major_version);
-		// We don't actually care about the minor version here
-		if (major_version_int >= 3)
-		{
-			return true;
-		}
-		return false;
+		return Profile::None;
 	}
+
+	if (major > 3 || (major == 3 && minor >= 3))
+	{
+		return Profile::DesktopGL33;
+	}
+
+	if (major == 3 && LocalGetIntegerv && LocalGetStringi)
+	{
+		GLint ext_count = 0;
+		LocalGetIntegerv(NUM_EXTENSIONS, &ext_count);
+		for (GLint i = 0; i < ext_count; i++)
+		{
+			const auto *ext = reinterpret_cast<const char *>(LocalGetStringi(EXTENSIONS, i));
+			if (ext && std::string(ext) == "GL_ARB_ES3_compatibility")
+			{
+				return Profile::DesktopES3Compat;
+			}
+		}
+	}
+
+	return Profile::None;
 }
 
-Gles3::Gles3(bool desktop_extension, std::string lib_name)
-    : loader(new Gles3Loader(desktop_extension, lib_name)), desktop_extension(desktop_extension)
+Gles3::Gles3(Profile profile) : loader(new Gles3Loader()), profile(profile)
 {
-	LogAssert(this->supported(desktop_extension, lib_name));
+	LogAssert(profile != Profile::None);
 	loader->load(ActiveTexture, "ActiveTexture");
 	loader->load(AttachShader, "AttachShader");
 	loader->load(BindAttribLocation, "BindAttribLocation");
@@ -458,20 +370,108 @@ Gles3::Gles3(bool desktop_extension, std::string lib_name)
 	loader->load(TexStorage3D, "TexStorage3D");
 	loader->load(GetInternalformativ, "GetInternalformativ");
 
-	this->VersionString = reinterpret_cast<const char *>(this->GetString(VERSION));
-	this->VendorString = reinterpret_cast<const char *>(this->GetString(VENDOR));
-	this->RendererString = reinterpret_cast<const char *>(this->GetString(RENDERER));
-	this->ExtensionString = reinterpret_cast<const char *>(this->GetString(EXTENSIONS));
-
-	GLint extension_count = 0;
-	this->GetIntegerv(NUM_EXTENSIONS, &extension_count);
-
-	for (int i = 0; i < extension_count; i++)
+	auto safeGetString = [this](GLenum name) -> std::string
 	{
-		this->Extensions.insert(reinterpret_cast<const char *>(this->GetStringi(EXTENSIONS, i)));
+		if (!this->GetString)
+			return "";
+		const auto *s = reinterpret_cast<const char *>(this->GetString(name));
+		return s ? std::string(s) : "";
+	};
+	this->VersionString = safeGetString(VERSION);
+	this->VendorString = safeGetString(VENDOR);
+	this->RendererString = safeGetString(RENDERER);
+	this->ShadingLanguageVersionString = safeGetString(SHADING_LANGUAGE_VERSION);
+
+	LogInfo("GL_VENDOR: \"{0}\"", this->VendorString);
+	LogInfo("GL_RENDERER: \"{0}\"", this->RendererString);
+	LogInfo("GL_VERSION: \"{0}\"", this->VersionString);
+	LogInfo("GL_SHADING_LANGUAGE_VERSION: \"{0}\"", this->ShadingLanguageVersionString);
+
+	// Use glGetStringi rather than glGetString(GL_EXTENSIONS) which is invalid in Core Profile.
+	if (this->GetIntegerv && this->GetStringi)
+	{
+		GLint extension_count = 0;
+		this->GetIntegerv(NUM_EXTENSIONS, &extension_count);
+
+		for (int i = 0; i < extension_count; i++)
+		{
+			const auto *ext = reinterpret_cast<const char *>(this->GetStringi(EXTENSIONS, i));
+			if (ext)
+			{
+				this->Extensions.insert(ext);
+				if (!this->ExtensionString.empty())
+					this->ExtensionString += ' ';
+				this->ExtensionString += ext;
+			}
+		}
 	}
 
 	this->KHR_debug = {this};
+}
+
+bool Gles3::hasRequiredFunctions() const
+{
+#define REQUIRE_GL_FN(name)                                                                        \
+	if (!this->name)                                                                               \
+	{                                                                                              \
+		LogWarning("Required OpenGL function gl" #name " could not be loaded");                    \
+		return false;                                                                              \
+	}
+	REQUIRE_GL_FN(ActiveTexture);
+	REQUIRE_GL_FN(AttachShader);
+	REQUIRE_GL_FN(BindBuffer);
+	REQUIRE_GL_FN(BindFramebuffer);
+	REQUIRE_GL_FN(BindTexture);
+	REQUIRE_GL_FN(BindVertexArray);
+	REQUIRE_GL_FN(BlendFuncSeparate);
+	REQUIRE_GL_FN(BufferData);
+	REQUIRE_GL_FN(BufferSubData);
+	REQUIRE_GL_FN(CheckFramebufferStatus);
+	REQUIRE_GL_FN(Clear);
+	REQUIRE_GL_FN(ClearColor);
+	REQUIRE_GL_FN(CompileShader);
+	REQUIRE_GL_FN(CreateProgram);
+	REQUIRE_GL_FN(CreateShader);
+	REQUIRE_GL_FN(DeleteBuffers);
+	REQUIRE_GL_FN(DeleteFramebuffers);
+	REQUIRE_GL_FN(DeleteProgram);
+	REQUIRE_GL_FN(DeleteShader);
+	REQUIRE_GL_FN(DeleteTextures);
+	REQUIRE_GL_FN(DeleteVertexArrays);
+	REQUIRE_GL_FN(DrawArrays);
+	REQUIRE_GL_FN(DrawArraysInstanced);
+	REQUIRE_GL_FN(Enable);
+	REQUIRE_GL_FN(EnableVertexAttribArray);
+	REQUIRE_GL_FN(FramebufferTexture2D);
+	REQUIRE_GL_FN(GenBuffers);
+	REQUIRE_GL_FN(GenFramebuffers);
+	REQUIRE_GL_FN(GenTextures);
+	REQUIRE_GL_FN(GenVertexArrays);
+	REQUIRE_GL_FN(GetFloatv);
+	REQUIRE_GL_FN(GetIntegerv);
+	REQUIRE_GL_FN(GetProgramInfoLog);
+	REQUIRE_GL_FN(GetProgramiv);
+	REQUIRE_GL_FN(GetShaderInfoLog);
+	REQUIRE_GL_FN(GetShaderiv);
+	REQUIRE_GL_FN(GetUniformLocation);
+	REQUIRE_GL_FN(LineWidth);
+	REQUIRE_GL_FN(LinkProgram);
+	REQUIRE_GL_FN(PixelStorei);
+	REQUIRE_GL_FN(ReadPixels);
+	REQUIRE_GL_FN(ShaderSource);
+	REQUIRE_GL_FN(TexImage2D);
+	REQUIRE_GL_FN(TexImage3D);
+	REQUIRE_GL_FN(TexParameteri);
+	REQUIRE_GL_FN(TexSubImage3D);
+	REQUIRE_GL_FN(Uniform1i);
+	REQUIRE_GL_FN(Uniform2f);
+	REQUIRE_GL_FN(UseProgram);
+	REQUIRE_GL_FN(VertexAttribDivisor);
+	REQUIRE_GL_FN(VertexAttribIPointer);
+	REQUIRE_GL_FN(VertexAttribPointer);
+	REQUIRE_GL_FN(Viewport);
+#undef REQUIRE_GL_FN
+	return true;
 }
 
 Gles3::~Gles3() { delete this->loader; }
@@ -480,12 +480,7 @@ Gles3::KhrDebug::KhrDebug(const Gles3 *parent) : supported(false), name("GL_KHR_
 {
 	if (!parent)
 		return;
-	if (parent->Extensions.count(name))
-	{
-		LogInfo("Extension {0} supported", name.c_str());
-		this->supported = true;
-	}
-	else
+	if (!parent->Extensions.count(name))
 	{
 		LogInfo("Extension {0} not supported", name.c_str());
 		return;
@@ -498,7 +493,7 @@ Gles3::KhrDebug::KhrDebug(const Gles3 *parent) : supported(false), name("GL_KHR_
 	//    by this extension must have a "KHR" suffix. When implemented in an
 	//    OpenGL context, all entry points must have NO suffix, as shown below.
 	//"""
-	if (parent->desktop_extension == false)
+	if (parent->profile == Profile::GLES3)
 	{
 		func_suffix = "KHR";
 	}
@@ -508,10 +503,20 @@ Gles3::KhrDebug::KhrDebug(const Gles3 *parent) : supported(false), name("GL_KHR_
 	parent->loader->load(GetDebugMessageLog, "GetDebugMessageLog" + func_suffix);
 	parent->loader->load(GetPointerv, "GetPointerv" + func_suffix);
 	parent->loader->load(PushDebugGroup, "PushDebugGroup" + func_suffix);
+	parent->loader->load(PopDebugGroup, "PopDebugGroup" + func_suffix);
 	parent->loader->load(ObjectLabel, "ObjectLabel" + func_suffix);
 	parent->loader->load(GetObjectLabel, "GetObjectLabel" + func_suffix);
 	parent->loader->load(ObjectPtrLabel, "ObjectPtrLabel" + func_suffix);
 	parent->loader->load(GetObjectPtrLabel, "GetObjectPtrLabel" + func_suffix);
+	if (DebugMessageCallback)
+	{
+		LogInfo("Extension {0} supported", name.c_str());
+		this->supported = true;
+	}
+	else
+	{
+		LogInfo("Extension {0} advertised but DebugMessageCallback unavailable", name.c_str());
+	}
 }
 
 } // namespace gles_wrap
