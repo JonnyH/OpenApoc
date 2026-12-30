@@ -102,6 +102,18 @@ static QStringList steamRoots()
 	{
 		roots.append(installPath);
 	}
+#elif defined(__APPLE__)
+	const QString home = QDir::homePath();
+	const QStringList candidates = {
+	    home + "/Library/Application Support/Steam",
+	};
+	for (const auto &candidate : candidates)
+	{
+		if (QDir(candidate).exists())
+		{
+			roots.append(candidate);
+		}
+	}
 #else
 	const QString home = QDir::homePath();
 	const QStringList candidates = {
@@ -239,6 +251,14 @@ QStringList detectCandidates()
 	{
 		addUniqueCandidate(candidates, "./data/cd.iso");
 	}
+#ifdef __APPLE__
+	const QString macUserCD =
+	    QDir::homePath() + "/Library/Application Support/OpenApoc/OpenApoc/cd.iso";
+	if (isPlausibleCDPath(macUserCD))
+	{
+		addUniqueCandidate(candidates, macUserCD);
+	}
+#endif
 	for (const auto &candidate : steamCandidates())
 	{
 		addUniqueCandidate(candidates, candidate);

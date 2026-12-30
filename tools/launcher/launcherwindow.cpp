@@ -1,6 +1,7 @@
 #include <QApplication>
 #include <QFileDialog>
 #include <QInputDialog>
+#include <QMessageBox>
 #include <QProcess>
 #include <QSize>
 #include <array>
@@ -101,9 +102,11 @@ LauncherWindow::LauncherWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui
 	this->currentFramework = mkup<OpenApoc::Framework>("OpenApoc_Launcher", false);
 	ui->setupUi(this);
 
+#ifndef __APPLE__
 	QIcon icon;
 	icon.addFile("apocicon.ico");
 	this->setWindowIcon(icon);
+#endif
 
 	connect(ui->exitButton, &QPushButton::clicked, this, &LauncherWindow::exit);
 	connect(ui->playButton, &QPushButton::clicked, this, &LauncherWindow::play);
@@ -136,7 +139,8 @@ LauncherWindow::LauncherWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui
 	setupMouseCapture();
 
 	ui->cdPath->setText(QString::fromStdString(OpenApoc::Options::cdPathOption.get()));
-	ui->dataPath->setText(QString::fromStdString(OpenApoc::Options::dataPathOption.get()));
+	this->initialDataPath = OpenApoc::Options::dataPathOption.get();
+	ui->dataPath->setText(QString::fromStdString(this->initialDataPath));
 
 	setupModList();
 	updateAvailableLanguages();
@@ -390,11 +394,16 @@ void LauncherWindow::saveConfig()
 	OpenApoc::Options::screenModeOption.set(ui->screenModeBox->currentText().toStdString());
 	OpenApoc::Options::screenDisplayNumberOption.set(ui->displayNumBox->currentIndex());
 	OpenApoc::Options::cdPathOption.set(ui->cdPath->text().toStdString());
-	OpenApoc::Options::dataPathOption.set(ui->dataPath->text().toStdString());
+	const auto configuredDataPath = ui->dataPath->text().toStdString();
+	if (configuredDataPath != this->initialDataPath)
+	{
+		OpenApoc::Options::dataPathOption.set(configuredDataPath);
+		this->initialDataPath = configuredDataPath;
+	}
 	OpenApoc::Options::languageOption.set(selectedLanguageID);
 	OpenApoc::Options::mouseCaptureOption.set(ui->mouseCaptureCheckBox->isChecked());
-	OpenApoc::config().save();
 	this->rebuildModList();
+	OpenApoc::config().save();
 }
 
 void LauncherWindow::play()
@@ -412,9 +421,12 @@ void LauncherWindow::play()
 	const auto ret = QProcess::startDetached(path, {});
 	if (!ret)
 	{
-		LogError("Failed to start OpenApoc process");
+		LogError("Failed to start OpenApoc process \"{0}\"", path.toStdString());
+		QMessageBox::critical(this, "Failed to launch OpenApoc",
+		                      QString("Could not start OpenApoc executable:\n%1").arg(path));
+		return;
 	}
-	this->exit();
+	QCoreApplication::quit();
 }
 
 void LauncherWindow::browseCDFile()

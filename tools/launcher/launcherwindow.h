@@ -57,4 +57,5 @@ class LauncherWindow : public QMainWindow
 
 	OpenApoc::UString selectedModName;
 	OpenApoc::UString selectedLanguageID;
+	OpenApoc::UString initialDataPath;
 };
