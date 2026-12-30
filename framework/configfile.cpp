@@ -8,9 +8,16 @@
 #include <fstream>
 #include <iostream>
 #include <list>
+#include <optional>
 #include <physfs.h>
+#include <set>
 #include <string>
 #include <variant>
+#include <vector>
+
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #include <boost/program_options.hpp>
 
@@ -53,6 +60,41 @@ template <typename Variant> struct any_to_variant<Variant, 0>
 		return boost::any_cast<typename std::variant_alternative<0, Variant>::type>(opt);
 	}
 };
+
+#ifdef __APPLE__
+// If the running executable lives inside a macOS app bundle (<name>.app/Contents/MacOS/<exe>),
+// return the bundle's Contents/Resources directory. Works regardless of working directory and
+// under macOS App Translocation. Returns std::nullopt for standalone binaries (e.g. unit tests).
+std::optional<fs::path> getMacOSBundleResourcesDir()
+{
+	uint32_t size = 0;
+	_NSGetExecutablePath(nullptr, &size);
+	if (size == 0)
+	{
+		return std::nullopt;
+	}
+	std::vector<char> buf(size);
+	if (_NSGetExecutablePath(buf.data(), &size) != 0)
+	{
+		return std::nullopt;
+	}
+	std::error_code ec;
+	fs::path exePath = fs::weakly_canonical(fs::path(buf.data()), ec);
+	if (ec || exePath.empty())
+	{
+		exePath = fs::path(buf.data());
+	}
+	const fs::path macosDir = exePath.parent_path();
+	const fs::path contentsDir = macosDir.parent_path();
+	const fs::path bundleDir = contentsDir.parent_path();
+	if (macosDir.filename() == "MacOS" && contentsDir.filename() == "Contents" &&
+	    bundleDir.extension() == ".app")
+	{
+		return contentsDir / "Resources";
+	}
+	return std::nullopt;
+}
+#endif
 } // namespace
 
 class ConfigFileImpl
@@ -67,6 +109,61 @@ class ConfigFileImpl
 
 	using ModifiedOptionT = std::variant<int, float, bool, UString>;
 	std::map<UString, ModifiedOptionT> modifiedOptions;
+
+	struct RegisteredOption
+	{
+		UString section;
+		UString longName;
+		UString shortName;
+		UString description;
+		std::optional<ModifiedOptionT> defaultValue;
+	};
+	std::vector<RegisteredOption> registeredOptions;
+
+	void setRegisteredDefault(const UString &section, const UString &longName,
+	                          const ModifiedOptionT &value)
+	{
+		for (auto &opt : this->registeredOptions)
+		{
+			if (opt.section == section && opt.longName == longName)
+			{
+				opt.defaultValue = value;
+				return;
+			}
+		}
+	}
+
+	void buildOptionSections()
+	{
+		this->optionSections.clear();
+		for (const auto &opt : this->registeredOptions)
+		{
+			this->createSection(opt.section);
+			UString combinedOption =
+			    opt.section.empty() ? opt.longName : (opt.section + "." + opt.longName);
+			if (!opt.shortName.empty())
+			{
+				combinedOption += "," + opt.shortName;
+			}
+			if (!opt.defaultValue.has_value())
+			{
+				this->optionSections[opt.section].add_options()(combinedOption.c_str(),
+				                                                opt.description.c_str());
+			}
+			else
+			{
+				std::visit(
+				    [&](const auto &defVal)
+				    {
+					    using T = std::decay_t<decltype(defVal)>;
+					    this->optionSections[opt.section].add_options()(
+					        combinedOption.c_str(), po::value<T>()->default_value(defVal),
+					        opt.description.c_str());
+				    },
+				    *opt.defaultValue);
+			}
+		}
+	}
 
 	struct ToStringVisitor
 	{
@@ -117,7 +214,8 @@ class ConfigFileImpl
 		// This can't go through the normal settings system, as it's used by the normal settings
 		// system...
 		std::ifstream portableFile("./portable.txt");
-		if (portableFile)
+		const bool portableMode = static_cast<bool>(portableFile);
+		if (portableMode)
 		{
 			LogInfo("portable mode set");
 			settingsPath = programName + "_";
@@ -127,16 +225,45 @@ class ConfigFileImpl
 			settingsPath = PHYSFS_getPrefDir("OpenApoc", programName.c_str());
 		}
 		settingsPath += "settings.conf";
+
+#ifdef __APPLE__
+		std::optional<fs::path> macBundleResourcesDir;
+		if (!portableMode)
+		{
+			macBundleResourcesDir = getMacOSBundleResourcesDir();
+			if (macBundleResourcesDir)
+			{
+				const fs::path bundleDataDir = *macBundleResourcesDir / "data";
+				const fs::path bundleModsDir = bundleDataDir / "mods";
+				const fs::path prefDir(PHYSFS_getPrefDir("OpenApoc", programName.c_str()));
+				const fs::path userSavesDir = (prefDir / "saves").lexically_normal();
+				const fs::path userCDPath = (prefDir / "cd.iso").lexically_normal();
+
+				LogInfo("Running from macOS app bundle; defaulting Data to \"{0}\", ModPath to "
+				        "\"{1}\", Saves to \"{2}\"",
+				        bundleDataDir.string(), bundleModsDir.string(), userSavesDir.string());
+				this->setRegisteredDefault("Framework", "Data", UString(bundleDataDir.string()));
+				this->setRegisteredDefault("Game", "ModPath", UString(bundleModsDir.string()));
+				this->setRegisteredDefault("Game.Save", "Directory",
+				                           UString(userSavesDir.string()));
+				this->setRegisteredDefault("Framework", "CD", UString(userCDPath.string()));
+			}
+		}
+#endif
+
 		// Setup some config-related options
 		this->addOption("", "help", "h", "Show help text and exit");
 		this->addOptionTyped<UString>("Config", "File", "", "Path to config file", settingsPath);
 		this->addOptionTyped<bool>("Config", "Read", "", "Read the config file at startup", true);
 		this->addOptionTyped<bool>("Config", "Save", "", "Save the config file at exit", true);
 
+		this->buildOptionSections();
+
 		po::options_description allOptions;
 		for (auto &optPair : this->optionSections)
 			allOptions.add(optPair.second);
 
+		std::set<UString> cliSpecifiedKeys;
 		try
 		{
 			auto parsed = po::command_line_parser(argc, argv)
@@ -144,6 +271,13 @@ class ConfigFileImpl
 			                  .options(allOptions)
 			                  .allow_unregistered()
 			                  .run();
+			for (const auto &opt : parsed.options)
+			{
+				if (!opt.unregistered && !opt.string_key.empty())
+				{
+					cliSpecifiedKeys.insert(opt.string_key);
+				}
+			}
 			po::store(parsed, vm);
 			auto unknown_options = po::collect_unrecognized(parsed.options, po::include_positional);
 			for (const auto &unknown : unknown_options)
@@ -188,6 +322,41 @@ class ConfigFileImpl
 				}
 			}
 		}
+
+#ifdef __APPLE__
+		if (macBundleResourcesDir)
+		{
+			auto healBundledDir = [&](const UString &key, const fs::path &bundleDir)
+			{
+				if (cliSpecifiedKeys.count(key) != 0)
+				{
+					return;
+				}
+				auto it = this->modifiedOptions.find(key);
+				if (it == this->modifiedOptions.end())
+				{
+					return;
+				}
+				const auto &configuredPath = std::get<UString>(it->second);
+				std::error_code ec;
+				if (!fs::is_directory(fs::path(configuredPath), ec) &&
+				    fs::is_directory(bundleDir, ec))
+				{
+					LogWarning("Configured {0} \"{1}\" does not exist; falling back to bundled "
+					           "directory \"{2}\"",
+					           key, configuredPath, bundleDir.string());
+					this->modifiedOptions.erase(it);
+					// Also replace the stale config value in vm with the bundle default.
+					vm.erase(key);
+					vm.insert(std::make_pair(
+					    key, po::variable_value(boost::any(UString(bundleDir.string())), true)));
+				}
+			};
+			const fs::path bundleDataDir = *macBundleResourcesDir / "data";
+			healBundledDir("Framework.Data", bundleDataDir);
+			healBundledDir("Game.ModPath", bundleDataDir / "mods");
+		}
+#endif
 
 		if (this->get("help"))
 		{
@@ -325,15 +494,8 @@ class ConfigFileImpl
 		{
 			LogError("Adding option when already parsed");
 		}
-		this->createSection(section);
-		UString combinedOption;
-		if (section.empty())
-			combinedOption = longName;
-		else
-			combinedOption = section + "." + longName;
-		if (!shortName.empty())
-			combinedOption += "," + shortName;
-		this->optionSections[section].add_options()(combinedOption.c_str(), description.c_str());
+		this->registeredOptions.push_back(
+		    {section, longName, shortName, description, std::nullopt});
 	}
 	template <typename T>
 	void addOptionTyped(const UString section, const UString longName, const UString shortName,
@@ -343,17 +505,8 @@ class ConfigFileImpl
 		{
 			LogError("Adding option when already parsed");
 		}
-		this->createSection(section);
-		UString combinedOption;
-		if (section.empty())
-			combinedOption = longName;
-		else
-			combinedOption = section + "." + longName;
-		if (!shortName.empty())
-			combinedOption += "," + shortName;
-		this->optionSections[section].add_options()(combinedOption.c_str(),
-		                                            po::value<T>()->default_value(defaultValue),
-		                                            description.c_str());
+		this->registeredOptions.push_back(
+		    {section, longName, shortName, description, ModifiedOptionT(defaultValue)});
 	}
 	void addPositionalArgument(const UString name, const UString description)
 	{

@@ -26,11 +26,6 @@
 #include <string_view>
 #include <vector>
 
-#ifdef __APPLE__
-// Used for NASTY chdir() app bundle hacks
-#include <unistd.h>
-#endif
-
 // SDL_syswm includes windows.h on windows, which does all kinds of polluting
 // defines/namespace stuff, so try to avoid that
 #define WIN32_LEAN_AND_MEAN
@@ -121,26 +116,6 @@ Framework::Framework(const UString programName, bool createWindow)
 
 	this->instance = this;
 
-#ifdef __APPLE__
-	{
-		// FIXME: A hack to set the working directory to the Resources directory in the app bundle.
-		char *basePath = SDL_GetBasePath();
-		// FIXME: How to check we're being run from the app bundle and not directly from the
-		// terminal? On my testing (macos 10.15.1 19B88) it seems to have a "/" working directory,
-		// which is unlikely in terminal use, so use that?
-		if (fs::current_path() == "/")
-		{
-			LogWarning("Setting working directory to \"{0}\"", basePath);
-			chdir(basePath);
-		}
-		else
-		{
-			LogWarning("Leaving default working directory \"{0}\"", fs::current_path().string());
-		}
-		SDL_free(basePath);
-	}
-#endif
-
 	if (!PHYSFS_isInit())
 	{
 		if (PHYSFS_init(programName.c_str()) == 0)
@@ -172,17 +147,18 @@ Framework::Framework(const UString programName, bool createWindow)
 	}
 	LogInfo("Loading config\n");
 	p->quitProgram = false;
-	UString settingsPath(PHYSFS_getPrefDir(PROGRAM_ORGANISATION, PROGRAM_NAME));
-	settingsPath += "/settings.cfg";
 
-	UString logPath(PHYSFS_getPrefDir(PROGRAM_ORGANISATION, PROGRAM_NAME));
+	fs::path logDir(".");
 	std::ifstream portableFile("./portable.txt");
-	if (portableFile)
+	if (!portableFile)
 	{
-		logPath = ".";
+		if (const char *prefDir = PHYSFS_getPrefDir(PROGRAM_ORGANISATION, PROGRAM_NAME))
+		{
+			logDir = prefDir;
+		}
 	}
 
-	logPath += "/log.txt";
+	const UString logPath = (logDir / "log.txt").lexically_normal().string();
 
 	enableFileLogger(logPath.c_str());
 
@@ -454,11 +430,22 @@ void Framework::processEvents()
 		{
 			if (e->keyboard().KeyCode == SDLK_PRINTSCREEN)
 			{
+				fs::path screenshotDir;
+#ifdef __APPLE__
+				std::ifstream portableFile("./portable.txt");
+				if (!portableFile)
+				{
+					screenshotDir = fs::path(PHYSFS_getPrefDir(PROGRAM_ORGANISATION, PROGRAM_NAME));
+				}
+#endif
 				int screenshotId = 0;
 				UString screenshotName;
 				do
 				{
-					screenshotName = format("screenshot{0:03}.png", screenshotId);
+					const UString fileName = format("screenshot{0:03}.png", screenshotId);
+					screenshotName = screenshotDir.empty()
+					                     ? fileName
+					                     : (screenshotDir / fileName).lexically_normal().string();
 					screenshotId++;
 				} while (fs::exists(fs::path(screenshotName)));
 				LogWarning("Writing screenshot to \"{0}\"", screenshotName);
