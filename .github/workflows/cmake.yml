@@ -64,3 +64,72 @@ jobs:
       # Execute tests defined by the CMake configuration.  
       # See https://cmake.org/cmake/help/latest/manual/ctest.1.html for more detail
       run: ctest -C $BUILD_TYPE
+
+  build-macos:
+    runs-on: macos-15
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Install dependencies
+      run: brew install cmake ninja boost pkg-config sdl2 qt@6 libvorbis xz
+
+    - name: Download minimal cd image
+      run: curl -fsSL http://s2.jonnyh.net/pub/cd_minimal.iso.xz -o "$GITHUB_WORKSPACE/data/cd.iso.xz"
+
+    - name: Extract minimal cd image
+      run: xz -d "$GITHUB_WORKSPACE/data/cd.iso.xz"
+
+    - name: Configure CMake
+      shell: bash
+      run: |
+        QT6_PREFIX="$(brew --prefix qt@6)"
+        BREW_PREFIX="$(brew --prefix)"
+        cmake -S "$GITHUB_WORKSPACE" -B "${{runner.workspace}}/build" \
+          -GNinja \
+          -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
+          -DUSE_PCH=ON \
+          -DCMAKE_PREFIX_PATH="${QT6_PREFIX};${BREW_PREFIX}"
+
+    - name: Build
+      shell: bash
+      run: cmake --build "${{runner.workspace}}/build" --parallel
+
+    - name: Test
+      working-directory: ${{runner.workspace}}/build
+      shell: bash
+      run: ctest --output-on-failure -C $BUILD_TYPE
+
+    - name: Package macOS app bundle
+      shell: bash
+      run: cmake --build "${{runner.workspace}}/build" --target package-macos
+
+    - name: Verify macOS app bundle
+      shell: bash
+      run: |
+        set -euo pipefail
+        APP="${{runner.workspace}}/build/package/OpenApoc.app"
+        plutil -lint "$APP/Contents/Info.plist"
+        BUNDLE_EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
+        test "$BUNDLE_EXE" = "OpenApoc_Launcher"
+        test -x "$APP/Contents/MacOS/OpenApoc_Launcher"
+        test -x "$APP/Contents/MacOS/OpenApoc"
+        test -f "$APP/Contents/Resources/OpenApoc.icns"
+        test -f "$APP/Contents/Resources/data/mods/base/base_gamestate"
+        test -f "$APP/Contents/Resources/data/mods/crashing_vehicles/crashing_vehicles_gamestate"
+        test -f "$APP/Contents/Resources/data/mods/offroad_vehicles/offroad_vehicles_gamestate"
+        test ! -e "$APP/Contents/Resources/data/cd.iso"
+        codesign --verify --deep --strict --verbose=2 "$APP"
+        HELP_OUT="$(cd /tmp && "$APP/Contents/MacOS/OpenApoc" --help 2>&1 || true)"
+        echo "$HELP_OUT"
+        NORMALIZED="$(printf '%s' "$HELP_OUT" | tr '\n' ' ' | tr -s ' ')"
+        echo "$NORMALIZED" | grep -F "OpenApoc.app/Contents/Resources/data"
+        echo "$NORMALIZED" | grep -F "Application Support/OpenApoc/OpenApoc/saves"
+
+    - name: Upload macOS app bundle artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: OpenApoc-macOS-arm64
+        path: ${{runner.workspace}}/build/package/OpenApoc-macOS-*.zip
