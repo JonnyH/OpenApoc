@@ -272,11 +272,16 @@ cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo ..
 make -j4
 ```
 
-* This should create a directory 'bin' under the build directory, with the 'OpenApoc' executable file. OpenApoc by default expects the data folder to be in the current working directory, so running the executable from the root of the git checkout should work.
+* This creates `./bin/OpenApoc.app` (inside the `build` directory), containing both `OpenApoc_Launcher` and `OpenApoc` along with the read-only game data (excluding `cd.iso`). Opening `OpenApoc.app` starts the launcher, where you can select your X-COM: Apocalypse CD image or directory; settings, logs, and saved games are stored under `~/Library/Application Support/OpenApoc/OpenApoc/`.
 
 ```sh
-cd ..
-open ./build/bin/OpenApoc.app
+open ./bin/OpenApoc.app
+```
+
+* To produce a self-contained, ad-hoc signed `OpenApoc.app` bundle (with Qt6 and Homebrew libraries deployed) and archive in `./package/`:
+
+```sh
+cmake --build . --target package-macos
 ```
 
 
@@ -316,7 +321,9 @@ Simple steps to play OpenApoc on Windows right now
 
 4) Run and enjoy!
 
-Linux and macOS users: After compiling (see [Building on Linux](#building-on-linux) or [Building on macOS](#building-on-macos) above), copy `cd.iso` into the `data/` directory and run the executable from the repository root.
+Linux users: After compiling (see [Building on Linux](#building-on-linux) above), copy `cd.iso` into the `data/` directory and run the executable from the repository root.
+
+macOS users: Open `OpenApoc.app` (from a release archive or built via [Building on macOS](#building-on-macos) above) and select your `cd.iso` / `XCOM.cue` or extracted CD directory in the launcher (or place `cd.iso` in `~/Library/Application Support/OpenApoc/OpenApoc/`).
 
 
 ## Contact us

@@ -16,7 +16,9 @@ set (LAUNCHER_SOURCE_FILES
 	cddetect.cpp
 	launcherwindow.ui)
 
-set(sources ${sources} "apocicon.rc")
+if (WIN32)
+	set(sources ${sources} "apocicon.rc")
+endif()
 
 list(APPEND ALL_SOURCE_FILES ${LAUNCHER_SOURCE_FILES})
 
@@ -27,12 +29,21 @@ target_link_libraries(OpenApoc_Launcher PRIVATE Qt6::Widgets)
 target_link_libraries(OpenApoc_Launcher PRIVATE OpenApoc_Library)
 target_link_libraries(OpenApoc_Launcher PRIVATE OpenApoc_Framework)
 
-set_target_properties(OpenApoc_Launcher PROPERTIES
+if (APPLE)
+	# Package the launcher directly inside OpenApoc.app/Contents/MacOS/ alongside OpenApoc
+	# rather than creating a second OpenApoc_Launcher.app bundle.
+	set_target_properties(OpenApoc_Launcher PROPERTIES
+		MACOSX_BUNDLE OFF
+		RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/OpenApoc.app/Contents/MacOS"
+		BUILD_RPATH "@executable_path/../Frameworks"
+		INSTALL_RPATH "@executable_path/../Frameworks"
+	)
+else()
+	set_target_properties(OpenApoc_Launcher PROPERTIES
 		WIN32_EXECUTABLE ON
-		MACOSX_BUNDLE ON
-)
-
-set_target_properties(OpenApoc_Launcher PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+		RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+	)
+endif()
 
 if(WIN32)
 	find_program(WINDEPLOYQT_EXECUTABLE windeployqt HINTS "${_qt_bin_dir}")

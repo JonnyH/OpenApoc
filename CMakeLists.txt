@@ -125,13 +125,27 @@ endif()
 
 
 if (APPLE)
-set(MACOSX_BUNDLE_BUNDLE_NAME OpenApoc)
+	if (BUILD_LAUNCHER)
+		set(OPENAPOC_MACOS_BUNDLE_EXECUTABLE "OpenApoc_Launcher")
+	else()
+		set(OPENAPOC_MACOS_BUNDLE_EXECUTABLE "OpenApoc")
+	endif()
+	if (CMAKE_OSX_DEPLOYMENT_TARGET)
+		set(OPENAPOC_MACOS_MIN_VERSION "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+	else()
+		set(OPENAPOC_MACOS_MIN_VERSION "12.0")
+	endif()
 
-ADD_EXECUTABLE(${CMAKE_PROJECT_NAME} MACOSX_BUNDLE game/main.cpp ${sources}
-		${FRAMEWORK_SOURCES})
+	ADD_EXECUTABLE(${CMAKE_PROJECT_NAME} MACOSX_BUNDLE game/main.cpp ${sources}
+			${FRAMEWORK_SOURCES})
+	set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES
+		MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/cmake/MacOSXBundleInfo.plist.in"
+		BUILD_RPATH "@executable_path/../Frameworks"
+		INSTALL_RPATH "@executable_path/../Frameworks"
+	)
 else()
-ADD_EXECUTABLE(${CMAKE_PROJECT_NAME} game/main.cpp ${sources}
-		${FRAMEWORK_SOURCES})
+	ADD_EXECUTABLE(${CMAKE_PROJECT_NAME} game/main.cpp ${sources}
+			${FRAMEWORK_SOURCES})
 endif()
 
 
@@ -159,6 +173,104 @@ if (NOT APPLE)
 		install(TARGETS ${CMAKE_PROJECT_NAME}
 				RUNTIME DESTINATION bin)
 		install(DIRECTORY ${CMAKE_SOURCE_DIR}data/ DESTINATION share/OpenApoc)
+else()
+	set(OPENAPOC_MACOS_APP_DIR "${CMAKE_BINARY_DIR}/bin/OpenApoc.app")
+	set(OPENAPOC_MACOS_ICNS "${OPENAPOC_MACOS_APP_DIR}/Contents/Resources/OpenApoc.icns")
+
+	add_custom_command(
+		OUTPUT "${OPENAPOC_MACOS_ICNS}"
+		COMMAND /bin/sh "${CMAKE_SOURCE_DIR}/cmake/make_macos_icns.sh"
+			"${CMAKE_SOURCE_DIR}/apocicon.ico"
+			"${OPENAPOC_MACOS_ICNS}"
+		DEPENDS "${CMAKE_SOURCE_DIR}/apocicon.ico" "${CMAKE_SOURCE_DIR}/cmake/make_macos_icns.sh"
+		COMMENT "Generating macOS app icon (OpenApoc.icns)"
+		VERBATIM
+	)
+
+	set(MACOS_BUNDLE_DEPS ${CMAKE_PROJECT_NAME} "${OPENAPOC_MACOS_ICNS}"
+		mod-crashing-vehicles mod-offroad_vehicles)
+	if (BUILD_LAUNCHER)
+		list(APPEND MACOS_BUNDLE_DEPS OpenApoc_Launcher)
+	endif()
+	if (BUILD_EXTRACTOR AND EXTRACT_DATA)
+		list(APPEND MACOS_BUNDLE_DEPS extract-data)
+	endif()
+
+	# Sync read-only data into OpenApoc.app/Contents/Resources/data while excluding any
+	# original CD images/files and build artifacts.
+	add_custom_target(macos-bundle-data ALL
+		COMMAND ${CMAKE_COMMAND} -E make_directory "${OPENAPOC_MACOS_APP_DIR}/Contents/Resources/data"
+		COMMAND rsync -a --delete
+			--exclude=cd.iso
+			--exclude=cd.iso.xz
+			--exclude=*.iso
+			--exclude=*.ISO
+			--exclude=*.cue
+			--exclude=*.CUE
+			--exclude=*.bin
+			--exclude=*.BIN
+			--exclude=*.xz
+			--exclude=/HELP/
+			--exclude=/MAPS/
+			--exclude=/RAWSOUND/
+			--exclude=/SAVEGAME/
+			--exclude=/SCENARIO/
+			--exclude=/SMK/
+			--exclude=/SOUND/
+			--exclude=/TACDATA/
+			--exclude=/TACEXE/
+			--exclude=/UFODATA/
+			--exclude=/UFOEXE/
+			--exclude=/UFOPAEDI/
+			--exclude=/MUSIC
+			--exclude=/xcom3/
+			--exclude=CMakeLists.txt
+			--exclude=CMakeFiles/
+			--exclude=Makefile
+			--exclude=mods/*/src/
+			--exclude=.DS_Store
+			--exclude=*.TMP
+			"${CMAKE_SOURCE_DIR}/data/"
+			"${OPENAPOC_MACOS_APP_DIR}/Contents/Resources/data/"
+		DEPENDS ${MACOS_BUNDLE_DEPS}
+		COMMENT "Syncing read-only data into OpenApoc.app/Contents/Resources/data"
+		VERBATIM
+	)
+
+	find_package(Python3 COMPONENTS Interpreter)
+	set(MACOS_DEPLOY_ARGS
+		--source-app "${OPENAPOC_MACOS_APP_DIR}"
+		--output-app "${CMAKE_BINARY_DIR}/package/OpenApoc.app"
+		--zip-output "${CMAKE_BINARY_DIR}/package/OpenApoc-macOS-${CMAKE_SYSTEM_PROCESSOR}.zip"
+	)
+	if (BUILD_LAUNCHER)
+		if (TARGET Qt6::qmake)
+			get_target_property(_qt6_qmake_location Qt6::qmake IMPORTED_LOCATION)
+			get_filename_component(_qt6_bin_dir "${_qt6_qmake_location}" DIRECTORY)
+			get_filename_component(_qt6_prefix_dir "${_qt6_bin_dir}" DIRECTORY)
+			if (EXISTS "${_qt6_prefix_dir}/lib")
+				list(APPEND MACOS_DEPLOY_ARGS --extra-lib-dir "${_qt6_prefix_dir}/lib")
+			endif()
+		endif()
+		find_program(MACDEPLOYQT_EXECUTABLE macdeployqt HINTS "${_qt6_bin_dir}")
+		if (MACDEPLOYQT_EXECUTABLE)
+			list(APPEND MACOS_DEPLOY_ARGS --macdeployqt "${MACDEPLOYQT_EXECUTABLE}")
+		else()
+			message(WARNING "macdeployqt not found; package-macos will bundle libraries without Qt plugin deployment")
+		endif()
+	endif()
+
+	if (Python3_Interpreter_FOUND)
+		add_custom_target(package-macos
+			COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/cmake/deploy_macos_bundle.py"
+				${MACOS_DEPLOY_ARGS}
+			DEPENDS macos-bundle-data
+			COMMENT "Deploying self-contained, ad-hoc signed OpenApoc.app bundle"
+			VERBATIM
+		)
+	else()
+		message(WARNING "Python3 not found; package-macos target disabled")
+	endif()
 endif()
 
 if(ENABLE_TESTS)
@@ -263,6 +375,12 @@ string(REPLACE "heads/" "branch/" OPENAPOC_VERSION_STRING_RAW ${OPENAPOC_VERSION
 # Remove 'special' character (e.g. '/') as that screws up filenames etc. Abuse
 # MAKE_C_IDENTIFIER for this instead of a list of 'banned' chars
 string(MAKE_C_IDENTIFIER "${OPENAPOC_VERSION_STRING_RAW}" OPENAPOC_VERSION_STRING )
+
+if (OPENAPOC_VERSION_STRING_RAW)
+	set(OPENAPOC_MACOS_BUNDLE_VERSION "${OPENAPOC_VERSION_STRING_RAW}")
+else()
+	set(OPENAPOC_MACOS_BUNDLE_VERSION "0.1.0-dev")
+endif()
 
 configure_file(version.h.in version.h)
 
